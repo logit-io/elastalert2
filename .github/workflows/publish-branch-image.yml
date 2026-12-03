@@ -97,7 +97,7 @@ jobs:
               action=build
             fi
           else
-            open=$(gh api "repos/${REPO}/pulls" -f state=open -f head="${owner}:${branch}" -f per_page=100 \
+            open=$(gh api -X GET "repos/${REPO}/pulls" -f state=open -f head="${owner}:${branch}" -f per_page=100 \
               --jq "[.[] | select(.head.repo.full_name == \"${REPO}\")] | length")
             if [[ "$open" -gt 0 ]]; then
               action=build
@@ -138,11 +138,13 @@ jobs:
     if: needs.slug.outputs.action == 'build' && github.actor != 'dependabot[bot]'
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 60
-    # One group per tag shared with cleanup. Runs queue instead of cancelling,
-    # so a cleanup is never cancelled by a push build.
+    # One group per tag, shared with cleanup. `queue: max` keeps every pending
+    # run (default is one), and nothing is cancelled, so a cleanup is never
+    # dropped by a later push build. See
+    # https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency
     concurrency:
-      group: publish-branch-${{ needs.slug.outputs.tag }}-${{ matrix.context }}
-      cancel-in-progress: false
+      group: branch-image-v2-${{ needs.slug.outputs.tag }}-${{ matrix.context }}
+      queue: max
     strategy:
       fail-fast: false
       matrix:
@@ -159,38 +161,44 @@ jobs:
           REPO: ${{ github.repository }}
         with:
           script: |
+            // Skip only when the pull request is confirmed closed or the commit is
+            // confirmed stale. Any other error (rate limit, API failure) fails the job.
             const [owner, repo] = process.env.REPO.split('/');
             let current = true;
             let reason = '';
-            try {
-              if (context.eventName === 'pull_request') {
-                const sent = context.payload.pull_request;
-                const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: sent.number });
-                if (pr.state !== 'open') {
-                  current = false;
-                  reason = 'the pull request is no longer open';
-                } else if (pr.head.sha !== sent.head.sha) {
-                  current = false;
-                  reason = 'the pull request has a newer commit';
-                }
-              } else {
+            if (context.eventName === 'pull_request') {
+              const sent = context.payload.pull_request;
+              const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: sent.number });
+              if (pr.state !== 'open') {
+                current = false;
+                reason = 'the pull request is no longer open';
+              } else if (pr.head.sha !== sent.head.sha) {
+                current = false;
+                reason = 'the pull request has a newer commit';
+              }
+            } else {
+              let tip;
+              try {
                 const { data: ref } = await github.rest.git.getRef({ owner, repo, ref: `heads/${process.env.BRANCH}` });
-                if (ref.object.sha !== context.sha) {
+                tip = ref.object.sha;
+              } catch (error) {
+                if (error.status !== 404) throw error;
+                current = false;
+                reason = 'the branch no longer exists';
+              }
+              if (current && tip !== context.sha) {
+                current = false;
+                reason = 'the branch has a newer commit';
+              }
+              if (current) {
+                const prs = await github.paginate(github.rest.pulls.list, {
+                  owner, repo, state: 'open', head: `${owner}:${process.env.BRANCH}`, per_page: 100,
+                });
+                if (!prs.some((p) => p.head.repo && p.head.repo.full_name === process.env.REPO)) {
                   current = false;
-                  reason = 'the branch has a newer commit';
-                } else {
-                  const prs = await github.paginate(github.rest.pulls.list, {
-                    owner, repo, state: 'open', head: `${owner}:${process.env.BRANCH}`, per_page: 100,
-                  });
-                  if (!prs.some((p) => p.head.repo && p.head.repo.full_name === process.env.REPO)) {
-                    current = false;
-                    reason = 'there is no open pull request from this repository';
-                  }
+                  reason = 'there is no open pull request from this repository';
                 }
               }
-            } catch (error) {
-              current = false;
-              reason = `the check failed (${error.status || error.message})`;
             }
             core.setOutput('current', String(current));
             if (!current) {
@@ -243,10 +251,10 @@ jobs:
     if: needs.slug.outputs.action == 'cleanup' && github.actor != 'dependabot[bot]'
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 10
-    # Same group as the build of this tag. Never cancelled.
+    # Same group as the build of this tag. Queued, never cancelled.
     concurrency:
-      group: publish-branch-${{ needs.slug.outputs.tag }}-${{ matrix.context }}
-      cancel-in-progress: false
+      group: branch-image-v2-${{ needs.slug.outputs.tag }}-${{ matrix.context }}
+      queue: max
     strategy:
       fail-fast: false
       matrix:
@@ -266,15 +274,13 @@ jobs:
           HUB_TOKEN: ${{ secrets.DOCKER_HUB_TOKEN }}
         with:
           script: |
+            // 401, 403 and 404 on delete are soft. A failed login, any other status
+            // and network errors fail the job.
             const [owner, repo] = process.env.REPO.split('/');
             const ref = `${process.env.PRE}${process.env.TAG}${process.env.SUF}`;
             const image = process.env.IMAGE;
             const note = async (message) => {
               core.info(message);
-              await core.summary.addRaw(message, true).write();
-            };
-            const warn = async (message) => {
-              core.warning(message);
               await core.summary.addRaw(message, true).write();
             };
 
@@ -286,46 +292,30 @@ jobs:
               return;
             }
 
-            let jwt;
-            try {
-              const login = await fetch('https://hub.docker.com/v2/users/login', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ username: process.env.HUB_USER, password: process.env.HUB_TOKEN }),
-              });
-              if (login.status === 401 || login.status === 403) {
-                await note(`The Docker Hub login was refused (HTTP ${login.status}), so \`${image}:${ref}\` was not deleted.`);
-                return;
-              }
-              if (!login.ok) {
-                await warn(`Docker Hub login returned HTTP ${login.status}, so \`${image}:${ref}\` was not deleted.`);
-                return;
-              }
-              jwt = (await login.json()).token;
-            } catch (error) {
-              await warn(`Docker Hub login failed (${error.message}), so \`${image}:${ref}\` was not deleted.`);
-              return;
+            const login = await fetch('https://hub.docker.com/v2/users/login', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ username: process.env.HUB_USER, password: process.env.HUB_TOKEN }),
+            });
+            if (!login.ok) {
+              throw new Error(`Docker Hub login returned HTTP ${login.status}`);
             }
+            const jwt = (await login.json()).token;
             if (!jwt) {
-              await warn(`Docker Hub login returned no token, so \`${image}:${ref}\` was not deleted.`);
-              return;
+              throw new Error('Docker Hub login returned no token');
             }
             core.setSecret(jwt);
 
-            try {
-              const res = await fetch(`https://hub.docker.com/v2/repositories/${image}/tags/${ref}/`, {
-                method: 'DELETE',
-                headers: { Authorization: `JWT ${jwt}` },
-              });
-              if ([200, 202, 204].includes(res.status)) {
-                await note(`Deleted \`${image}:${ref}\`.`);
-              } else if (res.status === 404) {
-                await note(`\`${image}:${ref}\` was already gone.`);
-              } else if (res.status === 401 || res.status === 403) {
-                await note(`The Docker Hub token lacks delete scope, so \`${image}:${ref}\` was not deleted.`);
-              } else {
-                await warn(`Docker Hub returned HTTP ${res.status} deleting \`${image}:${ref}\`.`);
-              }
-            } catch (error) {
-              await warn(`Deleting \`${image}:${ref}\` failed (${error.message}).`);
+            const res = await fetch(`https://hub.docker.com/v2/repositories/${image}/tags/${ref}/`, {
+              method: 'DELETE',
+              headers: { Authorization: `JWT ${jwt}` },
+            });
+            if ([200, 202, 204].includes(res.status)) {
+              await note(`Deleted \`${image}:${ref}\`.`);
+            } else if (res.status === 404) {
+              await note(`\`${image}:${ref}\` was already gone.`);
+            } else if (res.status === 401 || res.status === 403) {
+              await note(`The Docker Hub token lacks delete scope, so \`${image}:${ref}\` was not deleted.`);
+            } else {
+              throw new Error(`Docker Hub returned HTTP ${res.status} deleting ${image}:${ref}`);
             }
