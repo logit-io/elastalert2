@@ -2,6 +2,9 @@
 # Pushes IMAGE:<branch-slug> for branches with an open pull request from this
 # repository, and removes that tag when the pull request closes.
 # Release tags come from publish-tag.yml and are never touched here.
+#
+# Guards run on GitHub-hosted runners. Only same-repository, non-fork,
+# non-Dependabot work reaches the self-hosted runners that build and clean up.
 
 name: Publish branch image
 
@@ -25,9 +28,11 @@ jobs:
   slug:
     name: Work out the branch tag
     runs-on: ubuntu-latest
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      github.repository_owner == 'logit-io' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     outputs:
       tag: ${{ steps.slug.outputs.tag }}
+      branch: ${{ steps.slug.outputs.branch }}
       action: ${{ steps.slug.outputs.action }}
     steps:
       - id: slug
@@ -35,6 +40,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           PR_ACTION: ${{ github.event.action }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_USER: ${{ github.event.pull_request.user.login }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
@@ -46,21 +52,31 @@ jobs:
           set -euo pipefail
 
           # BEGIN-SLUG
+          slug_max=128
+          reserved_re=''
+          reserved_mode=prefix
           branch_slug() {
             local s
             s=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's#/#-#g; s#[^a-z0-9_.-]#-#g; s#^[.-]+##')
-            s=${s:0:128}
+            s=${s:0:slug_max}
             [[ -n "$s" ]] || s="branch"
             if [[ "$s" =~ ^v?[0-9]+(\.[0-9]+)*([.-].*)?$ ]] || [[ "$s" =~ ^(latest|master|main|stable)$ ]]; then
               s="branch-${s}"
-              s=${s:0:128}
+              s=${s:0:slug_max}
+            fi
+            if [[ -n "$reserved_re" && "$s" =~ $reserved_re ]]; then
+              if [[ "$reserved_mode" == suffix ]]; then
+                s="${s:0:slug_max-7}-branch"
+              else
+                s="branch-${s}"
+                s=${s:0:slug_max}
+              fi
             fi
             printf '%s' "$s"
           }
           # END-SLUG
 
           owner="${REPO%%/*}"
-          name="${REPO#*/}"
           action=skip
           if [[ "$EVENT_NAME" == "pull_request" ]]; then
             branch="$PR_HEAD_REF"
@@ -72,10 +88,8 @@ jobs:
             echo "${REF_NAME} is a tag. Skipping."
           elif [[ "$branch" == "$DEFAULT_BRANCH" || "$branch" == "master" || "$branch" == "main" ]]; then
             echo "${branch} is a default branch. Skipping."
-          elif [[ "$ACTOR" == "dependabot[bot]" ]]; then
+          elif [[ "$ACTOR" == "dependabot[bot]" || "$PR_USER" == "dependabot[bot]" || "$branch" == dependabot/* ]]; then
             echo "Dependabot runs cannot read the Docker Hub secrets. Skipping."
-          elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
-            action=build
           elif [[ "$EVENT_NAME" == "pull_request" ]]; then
             if [[ "$PR_ACTION" == "closed" ]]; then
               action=cleanup
@@ -83,9 +97,8 @@ jobs:
               action=build
             fi
           else
-            open=$(gh pr list --repo "$REPO" --head "$branch" --state open \
-              --json number,headRepository,headRepositoryOwner \
-              --jq "[.[] | select(.headRepositoryOwner.login == \"${owner}\" and .headRepository.name == \"${name}\")] | length")
+            open=$(gh api "repos/${REPO}/pulls" -f state=open -f head="${owner}:${branch}" -f per_page=100 \
+              --jq "[.[] | select(.head.repo.full_name == \"${REPO}\")] | length")
             if [[ "$open" -gt 0 ]]; then
               action=build
             else
@@ -96,15 +109,16 @@ jobs:
           slug=$(branch_slug "$branch")
 
           if [[ "$action" == "cleanup" ]]; then
-            others=$(gh pr list --repo "$REPO" --state open --limit 200 \
-              --json number,headRefName,headRepository,headRepositoryOwner \
-              --jq ".[] | select(.headRepositoryOwner.login == \"${owner}\" and .headRepository.name == \"${name}\" and (.number | tostring) != \"${PR_NUMBER}\") | .headRefName")
+            others=$(gh api --paginate "repos/${REPO}/pulls?state=open&per_page=100" \
+              --jq ".[] | select(.head.repo.full_name == \"${REPO}\" and (.number | tostring) != \"${PR_NUMBER}\") | .head.ref")
             while IFS= read -r other; do
               [[ -n "$other" ]] || continue
               if [[ "$(branch_slug "$other")" == "$slug" ]]; then
                 echo "Open pull request branch ${other} also uses tag ${slug}. Keeping the tag."
-                echo "### Branch image cleanup" >> "$GITHUB_STEP_SUMMARY"
-                echo "Kept \`${IMAGE}:${slug}\`: another open pull request branch (\`${other}\`) uses the same tag." >> "$GITHUB_STEP_SUMMARY"
+                {
+                  echo "### Branch image cleanup"
+                  echo "Kept \`${IMAGE}:${slug}\`: another open pull request branch (\`${other}\`) uses the same tag."
+                } >> "$GITHUB_STEP_SUMMARY"
                 action=skip
                 break
               fi
@@ -114,18 +128,21 @@ jobs:
           {
             echo "action=${action}"
             echo "tag=${slug}"
+            echo "branch=${branch}"
           } >> "$GITHUB_OUTPUT"
           echo "Branch ${branch} -> tag ${slug} (${action})"
 
   build:
     name: Build and push
     needs: slug
-    if: needs.slug.outputs.action == 'build'
-    runs-on: ubuntu-latest
-    # Branches that slugify to the same tag share one group, so they queue.
+    if: needs.slug.outputs.action == 'build' && github.actor != 'dependabot[bot]'
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 60
+    # One group per tag shared with cleanup. Runs queue instead of cancelling,
+    # so a cleanup is never cancelled by a push build.
     concurrency:
       group: publish-branch-${{ needs.slug.outputs.tag }}-${{ matrix.context }}
-      cancel-in-progress: true
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
@@ -134,14 +151,65 @@ jobs:
             pre: ""
             suf: ""
     steps:
+      - name: Check the branch is still current
+        id: fresh
+        uses: actions/github-script@v7
+        env:
+          BRANCH: ${{ needs.slug.outputs.branch }}
+          REPO: ${{ github.repository }}
+        with:
+          script: |
+            const [owner, repo] = process.env.REPO.split('/');
+            let current = true;
+            let reason = '';
+            try {
+              if (context.eventName === 'pull_request') {
+                const sent = context.payload.pull_request;
+                const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: sent.number });
+                if (pr.state !== 'open') {
+                  current = false;
+                  reason = 'the pull request is no longer open';
+                } else if (pr.head.sha !== sent.head.sha) {
+                  current = false;
+                  reason = 'the pull request has a newer commit';
+                }
+              } else {
+                const { data: ref } = await github.rest.git.getRef({ owner, repo, ref: `heads/${process.env.BRANCH}` });
+                if (ref.object.sha !== context.sha) {
+                  current = false;
+                  reason = 'the branch has a newer commit';
+                } else {
+                  const prs = await github.paginate(github.rest.pulls.list, {
+                    owner, repo, state: 'open', head: `${owner}:${process.env.BRANCH}`, per_page: 100,
+                  });
+                  if (!prs.some((p) => p.head.repo && p.head.repo.full_name === process.env.REPO)) {
+                    current = false;
+                    reason = 'there is no open pull request from this repository';
+                  }
+                }
+              }
+            } catch (error) {
+              current = false;
+              reason = `the check failed (${error.status || error.message})`;
+            }
+            core.setOutput('current', String(current));
+            if (!current) {
+              core.notice(`Not pushing: ${reason}.`);
+              await core.summary.addRaw(`Branch image not pushed: ${reason}.`, true).write();
+            }
+
       - uses: actions/checkout@v4
+        if: steps.fresh.outputs.current == 'true'
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
 
       - name: Set up Docker Buildx
+        if: steps.fresh.outputs.current == 'true'
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to Docker Hub
+        if: steps.fresh.outputs.current == 'true'
         uses: docker/login-action@v3
         with:
           username: ${{ vars.DOCKER_HUB_USERNAME }}
@@ -149,6 +217,7 @@ jobs:
 
       - name: Build and push
         id: build
+        if: steps.fresh.outputs.current == 'true'
         uses: docker/build-push-action@v5
         with:
           context: ${{ matrix.context }}
@@ -156,6 +225,7 @@ jobs:
           tags: ${{ env.IMAGE }}:${{ matrix.pre }}${{ needs.slug.outputs.tag }}${{ matrix.suf }}
 
       - name: Summary
+        if: steps.fresh.outputs.current == 'true'
         env:
           REF: ${{ env.IMAGE }}:${{ matrix.pre }}${{ needs.slug.outputs.tag }}${{ matrix.suf }}
           DIGEST: ${{ steps.build.outputs.digest }}
@@ -170,45 +240,92 @@ jobs:
   cleanup:
     name: Delete branch tag
     needs: slug
-    if: needs.slug.outputs.action == 'cleanup'
-    runs-on: ubuntu-latest
-    # Own group, never cancelled by push builds.
+    if: needs.slug.outputs.action == 'cleanup' && github.actor != 'dependabot[bot]'
+    runs-on: [self-hosted, Linux, X64]
+    timeout-minutes: 10
+    # Same group as the build of this tag. Never cancelled.
     concurrency:
-      group: publish-branch-cleanup-${{ needs.slug.outputs.tag }}
+      group: publish-branch-${{ needs.slug.outputs.tag }}-${{ matrix.context }}
       cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - context: .
+            pre: ""
+            suf: ""
     steps:
       - name: Delete branch tag from Docker Hub
+        uses: actions/github-script@v7
         env:
+          REPO: ${{ github.repository }}
           TAG: ${{ needs.slug.outputs.tag }}
+          PRE: ${{ matrix.pre }}
+          SUF: ${{ matrix.suf }}
           HUB_USER: ${{ vars.DOCKER_HUB_USERNAME }}
           HUB_TOKEN: ${{ secrets.DOCKER_HUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          note() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
-          # Each entry is prefix|suffix, matching the build matrix.
-          variants=("|")
-          echo "### Branch image cleanup" >> "$GITHUB_STEP_SUMMARY"
-          login=$(jq -n --arg u "$HUB_USER" --arg p "$HUB_TOKEN" '{username: $u, password: $p}' |
-            curl -sS -o login.json -w '%{http_code}' -X POST \
-              -H 'Content-Type: application/json' --data @- \
-              https://hub.docker.com/v2/users/login)
-          if [[ "$login" != "200" ]]; then
-            rm -f login.json
-            note "Could not log in to the Docker Hub API (HTTP ${login}). \`${IMAGE}:${TAG}\` was not deleted."
-            exit 0
-          fi
-          jwt=$(jq -r '.token' login.json)
-          rm -f login.json
-          echo "::add-mask::${jwt}"
-          for variant in "${variants[@]}"; do
-            ref="${variant%%|*}${TAG}${variant#*|}"
-            code=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE \
-              -H "Authorization: JWT ${jwt}" \
-              "https://hub.docker.com/v2/repositories/${IMAGE}/tags/${ref}/")
-            case "$code" in
-              200|202|204) note "Deleted \`${IMAGE}:${ref}\`." ;;
-              404) note "\`${IMAGE}:${ref}\` was already gone." ;;
-              401|403) note "The Docker Hub token lacks delete scope, so \`${IMAGE}:${ref}\` was not deleted." ;;
-              *) note "Docker Hub returned HTTP ${code} deleting \`${IMAGE}:${ref}\`." ;;
-            esac
-          done
+        with:
+          script: |
+            const [owner, repo] = process.env.REPO.split('/');
+            const ref = `${process.env.PRE}${process.env.TAG}${process.env.SUF}`;
+            const image = process.env.IMAGE;
+            const note = async (message) => {
+              core.info(message);
+              await core.summary.addRaw(message, true).write();
+            };
+            const warn = async (message) => {
+              core.warning(message);
+              await core.summary.addRaw(message, true).write();
+            };
+
+            const { data: pr } = await github.rest.pulls.get({
+              owner, repo, pull_number: context.payload.pull_request.number,
+            });
+            if (pr.state === 'open') {
+              await note(`Kept \`${image}:${ref}\`: the pull request was reopened.`);
+              return;
+            }
+
+            let jwt;
+            try {
+              const login = await fetch('https://hub.docker.com/v2/users/login', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ username: process.env.HUB_USER, password: process.env.HUB_TOKEN }),
+              });
+              if (login.status === 401 || login.status === 403) {
+                await note(`The Docker Hub login was refused (HTTP ${login.status}), so \`${image}:${ref}\` was not deleted.`);
+                return;
+              }
+              if (!login.ok) {
+                await warn(`Docker Hub login returned HTTP ${login.status}, so \`${image}:${ref}\` was not deleted.`);
+                return;
+              }
+              jwt = (await login.json()).token;
+            } catch (error) {
+              await warn(`Docker Hub login failed (${error.message}), so \`${image}:${ref}\` was not deleted.`);
+              return;
+            }
+            if (!jwt) {
+              await warn(`Docker Hub login returned no token, so \`${image}:${ref}\` was not deleted.`);
+              return;
+            }
+            core.setSecret(jwt);
+
+            try {
+              const res = await fetch(`https://hub.docker.com/v2/repositories/${image}/tags/${ref}/`, {
+                method: 'DELETE',
+                headers: { Authorization: `JWT ${jwt}` },
+              });
+              if ([200, 202, 204].includes(res.status)) {
+                await note(`Deleted \`${image}:${ref}\`.`);
+              } else if (res.status === 404) {
+                await note(`\`${image}:${ref}\` was already gone.`);
+              } else if (res.status === 401 || res.status === 403) {
+                await note(`The Docker Hub token lacks delete scope, so \`${image}:${ref}\` was not deleted.`);
+              } else {
+                await warn(`Docker Hub returned HTTP ${res.status} deleting \`${image}:${ref}\`.`);
+              }
+            } catch (error) {
+              await warn(`Deleting \`${image}:${ref}\` failed (${error.message}).`);
+            }
