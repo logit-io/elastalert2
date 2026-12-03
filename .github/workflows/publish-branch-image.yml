@@ -1,0 +1,214 @@
+# Replaces the branch builds Docker Hub Autobuilds used to publish.
+# Pushes IMAGE:<branch-slug> for branches with an open pull request from this
+# repository, and removes that tag when the pull request closes.
+# Release tags come from publish-tag.yml and are never touched here.
+
+name: Publish branch image
+
+on:
+  push:
+    branches-ignore:
+      - master
+      - main
+  workflow_dispatch:
+  pull_request:
+    types: [opened, reopened, ready_for_review, closed]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+env:
+  IMAGE: logit/elastalert2
+
+jobs:
+  slug:
+    name: Work out the branch tag
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    outputs:
+      tag: ${{ steps.slug.outputs.tag }}
+      action: ${{ steps.slug.outputs.action }}
+    steps:
+      - id: slug
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_ACTION: ${{ github.event.action }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+
+          # BEGIN-SLUG
+          branch_slug() {
+            local s
+            s=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's#/#-#g; s#[^a-z0-9_.-]#-#g; s#^[.-]+##')
+            s=${s:0:128}
+            [[ -n "$s" ]] || s="branch"
+            if [[ "$s" =~ ^v?[0-9]+(\.[0-9]+)*([.-].*)?$ ]] || [[ "$s" =~ ^(latest|master|main|stable)$ ]]; then
+              s="branch-${s}"
+              s=${s:0:128}
+            fi
+            printf '%s' "$s"
+          }
+          # END-SLUG
+
+          owner="${REPO%%/*}"
+          name="${REPO#*/}"
+          action=skip
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            branch="$PR_HEAD_REF"
+          else
+            branch="$REF_NAME"
+          fi
+
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            echo "${REF_NAME} is a tag. Skipping."
+          elif [[ "$branch" == "$DEFAULT_BRANCH" || "$branch" == "master" || "$branch" == "main" ]]; then
+            echo "${branch} is a default branch. Skipping."
+          elif [[ "$ACTOR" == "dependabot[bot]" ]]; then
+            echo "Dependabot runs cannot read the Docker Hub secrets. Skipping."
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            action=build
+          elif [[ "$EVENT_NAME" == "pull_request" ]]; then
+            if [[ "$PR_ACTION" == "closed" ]]; then
+              action=cleanup
+            else
+              action=build
+            fi
+          else
+            open=$(gh pr list --repo "$REPO" --head "$branch" --state open \
+              --json number,headRepository,headRepositoryOwner \
+              --jq "[.[] | select(.headRepositoryOwner.login == \"${owner}\" and .headRepository.name == \"${name}\")] | length")
+            if [[ "$open" -gt 0 ]]; then
+              action=build
+            else
+              echo "No open pull request from ${REPO} for ${branch}. Skipping."
+            fi
+          fi
+
+          slug=$(branch_slug "$branch")
+
+          if [[ "$action" == "cleanup" ]]; then
+            others=$(gh pr list --repo "$REPO" --state open --limit 200 \
+              --json number,headRefName,headRepository,headRepositoryOwner \
+              --jq ".[] | select(.headRepositoryOwner.login == \"${owner}\" and .headRepository.name == \"${name}\" and (.number | tostring) != \"${PR_NUMBER}\") | .headRefName")
+            while IFS= read -r other; do
+              [[ -n "$other" ]] || continue
+              if [[ "$(branch_slug "$other")" == "$slug" ]]; then
+                echo "Open pull request branch ${other} also uses tag ${slug}. Keeping the tag."
+                echo "### Branch image cleanup" >> "$GITHUB_STEP_SUMMARY"
+                echo "Kept \`${IMAGE}:${slug}\`: another open pull request branch (\`${other}\`) uses the same tag." >> "$GITHUB_STEP_SUMMARY"
+                action=skip
+                break
+              fi
+            done <<< "$others"
+          fi
+
+          {
+            echo "action=${action}"
+            echo "tag=${slug}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Branch ${branch} -> tag ${slug} (${action})"
+
+  build:
+    name: Build and push
+    needs: slug
+    if: needs.slug.outputs.action == 'build'
+    runs-on: ubuntu-latest
+    # Branches that slugify to the same tag share one group, so they queue.
+    concurrency:
+      group: publish-branch-${{ needs.slug.outputs.tag }}-${{ matrix.context }}
+      cancel-in-progress: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - context: .
+            pre: ""
+            suf: ""
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_TOKEN }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v5
+        with:
+          context: ${{ matrix.context }}
+          push: true
+          tags: ${{ env.IMAGE }}:${{ matrix.pre }}${{ needs.slug.outputs.tag }}${{ matrix.suf }}
+
+      - name: Summary
+        env:
+          REF: ${{ env.IMAGE }}:${{ matrix.pre }}${{ needs.slug.outputs.tag }}${{ matrix.suf }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "### Published branch image"
+            echo ""
+            echo "- **Image**: \`${REF}\`"
+            echo "- **Digest**: \`${DIGEST}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  cleanup:
+    name: Delete branch tag
+    needs: slug
+    if: needs.slug.outputs.action == 'cleanup'
+    runs-on: ubuntu-latest
+    # Own group, never cancelled by push builds.
+    concurrency:
+      group: publish-branch-cleanup-${{ needs.slug.outputs.tag }}
+      cancel-in-progress: false
+    steps:
+      - name: Delete branch tag from Docker Hub
+        env:
+          TAG: ${{ needs.slug.outputs.tag }}
+          HUB_USER: ${{ vars.DOCKER_HUB_USERNAME }}
+          HUB_TOKEN: ${{ secrets.DOCKER_HUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          note() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          # Each entry is prefix|suffix, matching the build matrix.
+          variants=("|")
+          echo "### Branch image cleanup" >> "$GITHUB_STEP_SUMMARY"
+          login=$(jq -n --arg u "$HUB_USER" --arg p "$HUB_TOKEN" '{username: $u, password: $p}' |
+            curl -sS -o login.json -w '%{http_code}' -X POST \
+              -H 'Content-Type: application/json' --data @- \
+              https://hub.docker.com/v2/users/login)
+          if [[ "$login" != "200" ]]; then
+            rm -f login.json
+            note "Could not log in to the Docker Hub API (HTTP ${login}). \`${IMAGE}:${TAG}\` was not deleted."
+            exit 0
+          fi
+          jwt=$(jq -r '.token' login.json)
+          rm -f login.json
+          echo "::add-mask::${jwt}"
+          for variant in "${variants[@]}"; do
+            ref="${variant%%|*}${TAG}${variant#*|}"
+            code=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE \
+              -H "Authorization: JWT ${jwt}" \
+              "https://hub.docker.com/v2/repositories/${IMAGE}/tags/${ref}/")
+            case "$code" in
+              200|202|204) note "Deleted \`${IMAGE}:${ref}\`." ;;
+              404) note "\`${IMAGE}:${ref}\` was already gone." ;;
+              401|403) note "The Docker Hub token lacks delete scope, so \`${IMAGE}:${ref}\` was not deleted." ;;
+              *) note "Docker Hub returned HTTP ${code} deleting \`${IMAGE}:${ref}\`." ;;
+            esac
+          done
